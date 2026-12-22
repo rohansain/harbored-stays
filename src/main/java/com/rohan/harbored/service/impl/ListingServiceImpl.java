@@ -88,7 +88,7 @@ public class ListingServiceImpl implements ListingService {
     )
     public PagedResponseDto<ListingResponseDto> searchListings(ListingSearchFilterDto filter, Pageable pageable) {
         log.info("Cache MISS for listingSearchResults [filter={}, page={}] - querying database",
-                filter, pageable.getPageNumber());
+                filter, pageable.isPaged() ? pageable.getPageNumber() : "unpaged");
 
         if (filter != null) {
             if (filter.getMinPrice() != null && filter.getMaxPrice() != null) {
@@ -142,7 +142,7 @@ public class ListingServiceImpl implements ListingService {
         listing.setPricePerMonth(request.getPricePerMonth());
         listing.setMinStayMonths(request.getMinStayMonths());
         listing.setMaxStayMonths(request.getMaxStayMonths());
-        Listing updated = listingRepository.save(listing);
+        Listing updated = listingRepository.saveAndFlush(listing);
         log.info("Evicted {} cache after updating listing ID: {}", RedisConfig.SEARCH_RESULTS_CACHE, id);
         return listingMapper.toResponseDto(updated);
     }

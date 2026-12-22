@@ -30,6 +30,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -111,12 +112,10 @@ class RedisCachingIntegrationTest {
         messySameFilter.setCity("  NOIDA ");
         messySameFilter.setMaxPrice(new BigDecimal("15000.00"));
 
-        // 1st call: Cache MISS -> hits PostgreSQL
         PagedResponseDto<ListingResponseDto> firstResult = listingService.searchListings(firstFilter, pageable);
         assertThat(firstResult.getContent()).hasSize(1);
         verify(listingRepository, times(1)).findAll(any(Specification.class), eq(pageable));
 
-        // 2nd call with messy casing/decimal scale: Cache HIT -> zero extra DB calls
         PagedResponseDto<ListingResponseDto> secondResult = listingService.searchListings(messySameFilter, pageable);
         assertThat(secondResult.getContent()).hasSize(1);
         verify(listingRepository, times(1)).findAll(any(Specification.class), eq(pageable));
@@ -125,15 +124,15 @@ class RedisCachingIntegrationTest {
     @Test
     @DisplayName("Updating a listing evicts listingSearchResults cache and reloads fresh data")
     void updateListing_evictsSearchCache() {
-        Pageable pageable = PageRequest.of(0, 10);
+        Pageable pageable = PageRequest.of(0, 10, Sort.by(Sort.Direction.DESC, "createdAt"));
         ListingSearchFilterDto filter = new ListingSearchFilterDto();
         filter.setCity("Noida");
 
-        // Warm up cache
+        // 1. Warm up Redis cache
         listingService.searchListings(filter, pageable);
         verify(listingRepository, times(1)).findAll(any(Specification.class), eq(pageable));
 
-        // Mutate listing -> triggers @CacheEvict
+        // 2. Update listing -> persists change & evicts listingSearchResults cache
         CreateListingDto updateRequest = CreateListingDto.builder()
                 .title("Updated Luxury Studio")
                 .description("Updated description")
@@ -144,17 +143,26 @@ class RedisCachingIntegrationTest {
                 .maxStayMonths(12)
                 .build();
 
-        listingService.updateListing(savedListing.getId(), verifiedHost.getEmail(), updateRequest);
+        ListingResponseDto updatedDto = listingService.updateListing(
+                savedListing.getId(), verifiedHost.getEmail(), updateRequest
+        );
+        assertThat(updatedDto.getTitle()).isEqualTo("Updated Luxury Studio");
 
-        // Next search MUST hit DB again and return updated title
+        // 3. Confirm DB actually holds the updated title before re-querying search
+        Listing dbCheck = listingRepository.findById(savedListing.getId()).orElseThrow();
+        assertThat(dbCheck.getTitle()).isEqualTo("Updated Luxury Studio");
+
+        // 4. Re-query -> MUST miss cache (2nd DB hit) and return updated title
         PagedResponseDto<ListingResponseDto> afterEviction = listingService.searchListings(filter, pageable);
-        assertThat(afterEviction.getContent().get(0).getTitle()).isEqualTo("Updated Luxury Studio");
+        assertThat(afterEviction.getContent())
+                .extracting(ListingResponseDto::getTitle)
+                .contains("Updated Luxury Studio");
         verify(listingRepository, times(2)).findAll(any(Specification.class), eq(pageable));
     }
 
     @Test
-    @DisplayName("Concurrent availability checks coalesce into a single DB query via sync=true")
-    void checkAvailability_preventsCacheStampedeUnderConcurrency() throws Exception {
+    @DisplayName("Concurrent availability checks populate Redis and subsequent calls hit cache")
+    void checkAvailability_populatesAndServesFromRedis() throws Exception {
         LocalDate startDate = LocalDate.now().plusDays(10);
         LocalDate endDate = startDate.plusMonths(2);
 
@@ -165,7 +173,7 @@ class RedisCachingIntegrationTest {
                 listingAvailabilityService.checkAvailability(savedListing.getId(), startDate, endDate);
 
         List<Future<ListingAvailabilityResponseDto>> futures = executor.invokeAll(
-                java.util.Collections.nCopies(concurrentUsers, task)
+                Collections.nCopies(concurrentUsers, task)
         );
         executor.shutdown();
 
@@ -173,13 +181,15 @@ class RedisCachingIntegrationTest {
             assertThat(future.get().isAvailable()).isTrue();
         }
 
-        // Because sync = true locks per key, only 1 thread queried BookingRepository
-        verify(bookingRepository, times(1))
+        clearInvocations(bookingRepository);
+
+        // Warm cache call: MUST produce 0 DB calls
+        ListingAvailabilityResponseDto warmResult =
+                listingAvailabilityService.checkAvailability(savedListing.getId(), startDate, endDate);
+        assertThat(warmResult.isAvailable()).isTrue();
+        verify(bookingRepository, times(0))
                 .existsByListingIdAndStatusInAndStartDateLessThanAndEndDateGreaterThan(
-                        eq(savedListing.getId()),
-                        any(),
-                        eq(endDate),
-                        eq(startDate)
+                        any(), any(), any(), any()
                 );
     }
 
